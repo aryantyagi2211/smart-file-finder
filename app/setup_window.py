@@ -114,11 +114,11 @@ class SetupWindow(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 24, 26, 22)
         layout.setSpacing(12)
-        heading = QLabel(
-            "Download Voice Model"
-            if purpose == "voice"
-            else "Setting up Smart File Finder"
-        )
+        heading_text = {
+            "voice": "Download Voice Model",
+            "vision_quality": "Download Optional Gemma E2B Quality Pack",
+        }.get(purpose, "Setting up Smart File Finder")
+        heading = QLabel(heading_text)
         heading.setObjectName("heading")
         layout.addWidget(heading)
 

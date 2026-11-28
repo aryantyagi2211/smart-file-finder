@@ -21,6 +21,11 @@ from app_paths import (
     get_required_models_for_tier,
     get_voice_model_for_tier,
 )
+from indexing.background_mode import (
+    GENTLE_MODE,
+    get_background_mode,
+    normalize_background_mode,
+)
 
 
 class ModelDownloadError(RuntimeError):
@@ -95,6 +100,7 @@ def download_model(
     progress_cb=None,
     cancel_event=None,
     download_source="application",
+    background_mode=None,
 ):
     """Download and verify one pinned snapshot; Hub cache files allow resume."""
     if download_source not in {
@@ -104,7 +110,9 @@ def download_model(
     }:
         raise ValueError(f"Unsupported model download source: {download_source}")
 
-    if model.get("status") not in {"ready", "untested"} or not model.get("repo_id"):
+    if model.get("status") not in {
+        "ready", "untested", "heavy, optional"
+    } or not model.get("repo_id"):
         raise ModelDownloadError("This model is planned and cannot be downloaded yet.")
 
     repo_id = model["repo_id"]
@@ -174,14 +182,22 @@ def download_model(
 
     set_huggingface_offline(False)
     try:
-        downloaded_path = Path(snapshot_download(
-            repo_id=repo_id,
-            revision=revision,
-            cache_dir=str(models_dir),
-            token=False,
-            allow_patterns=list(files),
-            tqdm_class=ProgressTqdm,
-        ))
+        selected_mode = normalize_background_mode(
+            get_background_mode()
+            if background_mode is None
+            else background_mode
+        )
+        snapshot_options = {
+            "repo_id": repo_id,
+            "revision": revision,
+            "cache_dir": str(models_dir),
+            "token": False,
+            "allow_patterns": list(files),
+            "tqdm_class": ProgressTqdm,
+        }
+        if selected_mode == GENTLE_MODE:
+            snapshot_options["max_workers"] = 2
+        downloaded_path = Path(snapshot_download(**snapshot_options))
         for relative_path, expected_size in files.items():
             path = downloaded_path / relative_path
             if not path.is_file() or path.stat().st_size != expected_size:

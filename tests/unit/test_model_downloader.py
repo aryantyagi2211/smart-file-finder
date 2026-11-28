@@ -163,11 +163,14 @@ def test_failed_download_can_be_retried_and_progress_is_monotonic(
 ):
     model, _, models_dir, _ = tiny_registry
     attempts = []
+    worker_limits = []
 
     def fake_snapshot_download(
-        repo_id, revision, cache_dir, tqdm_class, token, allow_patterns
+        repo_id, revision, cache_dir, tqdm_class, token, allow_patterns,
+        max_workers=8,
     ):
         attempts.append(1)
+        worker_limits.append(max_workers)
         assert "HF_HUB_OFFLINE" not in os.environ
         if len(attempts) == 1:
             snapshot = (
@@ -196,6 +199,7 @@ def test_failed_download_can_be_retried_and_progress_is_monotonic(
     )
 
     assert len(attempts) == 2
+    assert worker_limits == [2, 2]
     assert result == app_paths.find_model(model["repo_id"])
     marker = json.loads(
         (result / ".smart-file-finder-complete.json").read_text(
@@ -216,7 +220,8 @@ def test_cancelled_download_is_not_reported_present(tiny_registry, monkeypatch):
     cancel_event = __import__("threading").Event()
 
     def fake_snapshot_download(
-        repo_id, revision, cache_dir, tqdm_class, token, allow_patterns
+        repo_id, revision, cache_dir, tqdm_class, token, allow_patterns,
+        max_workers=8,
     ):
         with tqdm_class(
             total=8, unit="B", file=io.StringIO(), disable=False
@@ -236,6 +241,22 @@ def test_cancelled_download_is_not_reported_present(tiny_registry, monkeypatch):
         )
 
     assert app_paths.find_model(model["repo_id"]) is None
+
+
+def test_full_mode_does_not_override_hub_worker_count(tiny_registry, monkeypatch):
+    model, _, _, _ = tiny_registry
+    options_seen = []
+
+    def fake_snapshot_download(**options):
+        options_seen.append(options)
+        return str(_write_snapshot(options["cache_dir"], model))
+
+    monkeypatch.setattr(
+        model_downloader, "snapshot_download", fake_snapshot_download
+    )
+    model_downloader.download_model(model, background_mode="full")
+
+    assert "max_workers" not in options_seen[0]
 
 
 def test_download_requires_explicit_click_and_retries_missing_model(
@@ -403,13 +424,13 @@ def test_model_registry_defaults_keep_untested_big_model_optional(
 
     assert len([model for model in config["models"] if model["status"] == "ready"]) == 8
     assert any(
-        model["status"] == "untested"
-        and model["repo_id"] == "google/gemma-4-E4B-it"
+        model["status"] == "heavy, optional"
+        and model["repo_id"] == "google/gemma-4-E2B-it"
         for model in config["optional_models"]
     )
     assert config["tiers"]["small"]["min_free_disk_gb"] == 3
-    assert config["tiers"]["mid"]["min_free_disk_gb"] == 19
-    assert config["tiers"]["big"]["min_free_disk_gb"] == 19
+    assert config["tiers"]["mid"]["min_free_disk_gb"] == 7
+    assert config["tiers"]["big"]["min_free_disk_gb"] == 7
 
 
 def test_each_tier_requires_embedding_primary_vision_and_voice_models():
@@ -424,39 +445,41 @@ def test_each_tier_requires_embedding_primary_vision_and_voice_models():
     }
     assert {model["repo_id"] for model in mid} == {
         "sentence-transformers/all-mpnet-base-v2",
-        "google/gemma-4-E2B-it",
+        "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
         "dropbox-dash/faster-whisper-large-v3-turbo",
     }
     assert {model["repo_id"] for model in big} == {
         "sentence-transformers/all-mpnet-base-v2",
-        "google/gemma-4-E2B-it",
+        "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
         "dropbox-dash/faster-whisper-large-v3-turbo",
     }
     assert "HuggingFaceTB/SmolVLM-500M-Instruct" not in {
         model["repo_id"] for model in mid + big
     }
-    assert "google/gemma-4-E4B-it" not in {
+    assert "google/gemma-4-E2B-it" not in {
         model["repo_id"] for model in big
     }
 
 
-def test_optional_e4b_setting_replaces_big_primary_model(
+def test_optional_gemma_setting_replaces_high_primary_model(
     tiny_registry, monkeypatch
 ):
     _, _, _, config_path = tiny_registry
     config = json.loads(config_path.read_text(encoding="utf-8"))
     config["tiers"]["big"] = {
-        "vision_model_repo_id": "google/gemma-4-E2B-it"
+        "vision_model_repo_id": "test/tiny-vision"
     }
-    config["models"].append({
+    config["optional_models"] = [{
         "name": "Gemma E2B",
         "purpose": "vision",
         "repo_id": "google/gemma-4-E2B-it",
         "revision": "e2b",
-        "tiers": ["mid", "big"],
-        "status": "ready",
+        "tiers": [],
+        "setting_value": "google/gemma-4-E2B-it",
+        "optional_pack": True,
+        "status": "heavy, optional",
         "files": {"config.json": 1},
-    })
+    }]
     config["models"].append({
         "name": "Whisper small.en",
         "purpose": "voice",
@@ -466,27 +489,17 @@ def test_optional_e4b_setting_replaces_big_primary_model(
         "status": "ready",
         "files": {"config.json": 1},
     })
-    config["optional_models"] = [{
-        "name": "Gemma E4B",
-        "purpose": "vision",
-        "repo_id": "google/gemma-4-E4B-it",
-        "revision": "e4b",
-        "for_tier": "big",
-        "setting_value": "gemma-4-E4B-it",
-        "status": "untested",
-        "files": {"config.json": 1},
-    }]
     config_path.write_text(json.dumps(config), encoding="utf-8")
     monkeypatch.setattr(
-        app_paths, "get_big_vision_model_setting",
-        lambda: "gemma-4-E4B-it",
+        app_paths, "get_vision_model_override",
+        lambda: "google/gemma-4-E2B-it",
     )
 
     required = model_downloader.models_for_tier("big")
 
     assert {model["repo_id"] for model in required} == {
         "test/tiny-model",
-        "google/gemma-4-E4B-it",
+        "google/gemma-4-E2B-it",
         "test/voice",
     }
 

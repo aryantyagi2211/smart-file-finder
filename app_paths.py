@@ -21,18 +21,18 @@ MODEL_TIER_DEFAULTS = {
         "big": {
             "min_ram_gb": 24,
             "min_vram_gb": 12,
-            "min_free_disk_gb": 19,
-            "vision_model": "google/gemma-4-E2B-it (4-bit)",
-            "vision_model_repo_id": "google/gemma-4-E2B-it",
+            "min_free_disk_gb": 7,
+            "vision_model": "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
+            "vision_model_repo_id": "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
             "whisper_model_size": "large-v3-turbo",
             "summarizer": "yes",
         },
         "mid": {
             "min_ram_gb": 12,
             "min_vram_gb": 4,
-            "min_free_disk_gb": 19,
-            "vision_model": "google/gemma-4-E2B-it (4-bit)",
-            "vision_model_repo_id": "google/gemma-4-E2B-it",
+            "min_free_disk_gb": 7,
+            "vision_model": "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
+            "vision_model_repo_id": "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
             "whisper_model_size": "large-v3-turbo",
             "summarizer": "yes",
         },
@@ -95,31 +95,39 @@ MODEL_TIER_DEFAULTS = {
             },
         },
         {
-            "name": "Gemma 4 E2B-it",
+            "name": "Qwen3-VL-2B-Instruct (pre-quantized 4-bit)",
             "purpose": "vision",
-            "repo_id": "google/gemma-4-E2B-it",
-            "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
-            "download_size_gb": 10.278806153,
-            "download_size_bytes": 10278806153,
-            "repository_size_gb": 10.278835678,
-            "repository_size_bytes": 10278835678,
-            "repository_file_count": 9,
-            "family": "gemma4",
+            "repo_id": "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
+            "revision": "d527b0e0b9a987d5d9d81d2d32ea72dda74751f6",
+            "download_size_gb": 2.422588614,
+            "download_size_bytes": 2422588614,
+            "repository_size_gb": 2.422598194,
+            "repository_size_bytes": 2422598194,
+            "repository_file_count": 14,
+            "family": "qwen3vl",
             "requires_cuda": True,
             "tiers": ["mid", "big"],
             "status": "ready",
-            "prompt": "Describe this image in one or two sentences, focusing on what it depicts.",
-            "max_new_tokens": 60,
+            "prompt": (
+                "Describe only the visible subject, objects, text, and "
+                "setting in one concise sentence. Do not infer unseen details."
+            ),
+            "max_new_tokens": 120,
             "license": "apache-2.0",
             "gated": False,
             "files": {
-                "chat_template.jinja": 18569,
-                "config.json": 4954,
-                "generation_config.json": 208,
-                "model.safetensors": 10246621918,
-                "processor_config.json": 1689,
-                "tokenizer.json": 32155733,
-                "tokenizer_config.json": 3082,
+                "added_tokens.json": 707,
+                "chat_template.jinja": 5292,
+                "config.json": 4297,
+                "generation_config.json": 213,
+                "merges.txt": 1671853,
+                "model.safetensors": 2406693586,
+                "preprocessor_config.json": 782,
+                "special_tokens_map.json": 614,
+                "tokenizer.json": 11422654,
+                "tokenizer_config.json": 10966,
+                "video_preprocessor_config.json": 817,
+                "vocab.json": 2776833,
             },
         },
         {
@@ -278,31 +286,32 @@ MODEL_TIER_DEFAULTS = {
     ],
     "optional_models": [
         {
-            "name": "Gemma 4 E4B-it",
+            "name": "Gemma 4 E2B-it (heavy, optional quality pack)",
             "purpose": "vision",
-            "repo_id": "google/gemma-4-E4B-it",
-            "revision": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
-            "download_size_gb": 16.024781005,
-            "download_size_bytes": 16024781005,
-            "repository_size_gb": 16.024810531,
-            "repository_size_bytes": 16024810531,
+            "repo_id": "google/gemma-4-E2B-it",
+            "revision": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+            "download_size_gb": 10.278806153,
+            "download_size_bytes": 10278806153,
+            "repository_size_gb": 10.278835678,
+            "repository_size_bytes": 10278835678,
             "repository_file_count": 9,
             "family": "gemma4",
             "requires_cuda": True,
-            "for_tier": "big",
-            "setting_value": "gemma-4-E4B-it",
-            "status": "untested",
+            "tiers": [],
+            "setting_value": "google/gemma-4-E2B-it",
+            "optional_pack": True,
+            "status": "heavy, optional",
             "prompt": "Describe this image in one or two sentences, focusing on what it depicts.",
             "max_new_tokens": 60,
             "license": "apache-2.0",
             "gated": False,
             "files": {
                 "chat_template.jinja": 18569,
-                "config.json": 5145,
+                "config.json": 4954,
                 "generation_config.json": 208,
-                "model.safetensors": 15992595884,
+                "model.safetensors": 10246621918,
                 "processor_config.json": 1689,
-                "tokenizer.json": 32156428,
+                "tokenizer.json": 32155733,
                 "tokenizer_config.json": 3082,
             },
         },
@@ -383,7 +392,9 @@ def find_model(repo_id):
         ),
         None,
     )
-    if model is None or model.get("status") not in {"ready", "untested"}:
+    if model is None or model.get("status") not in {
+        "ready", "untested", "heavy, optional"
+    }:
         return None
 
     revision = model.get("revision")
@@ -432,47 +443,47 @@ def _all_models(config):
     )
 
 
-def get_big_vision_model_setting(settings_path=None):
-    """Return the configured big-tier model, defaulting to Gemma E2B."""
+def get_vision_model_override(settings_path=None):
+    """Return the selected optional vision pack, or ``auto`` for tier defaults."""
     path = settings_path or get_config_path("settings.json")
     try:
         with open(path, encoding="utf-8-sig") as settings_file:
-            value = json.load(settings_file).get(
-                "big_vision_model", "gemma-4-E2B-it"
-            )
+            value = json.load(settings_file).get("vision_model_override", "auto")
     except (OSError, json.JSONDecodeError) as error:
         from observability.logger import log
 
-        log(f"WARNING: Could not read big vision model setting: {error}")
-        return "gemma-4-E2B-it"
+        log(f"WARNING: Could not read vision model setting: {error}")
+        return "auto"
 
-    if value not in {"gemma-4-E2B-it", "gemma-4-E4B-it"}:
+    if not isinstance(value, str) or value not in {
+        "auto", "google/gemma-4-E2B-it"
+    }:
         from observability.logger import log
 
         log(
-            f"WARNING: Invalid big_vision_model {value!r}; "
-            "using gemma-4-E2B-it"
+            f"WARNING: Invalid vision_model_override {value!r}; using auto"
         )
-        return "gemma-4-E2B-it"
+        return "auto"
     return value
 
 
 def get_primary_vision_model_for_tier(
-    tier, config=None, big_vision_model=None
+    tier, config=None, vision_model_override=None
 ):
     registry = config or load_model_registry()
-    if tier == "big":
-        selected = (
-            big_vision_model
-            if big_vision_model is not None
-            else get_big_vision_model_setting()
-        )
-        if selected == "gemma-4-E4B-it":
+    if tier in {"mid", "big"}:
+        selected = vision_model_override
+        if selected is None:
+            selected = get_vision_model_override()
+        if selected != "auto":
             return next(
                 (
-                    model for model in registry.get("optional_models", [])
-                    if model.get("setting_value") == selected
-                    and model.get("status") in {"ready", "untested"}
+                    model for model in _all_models(registry)
+                    if model.get("repo_id") == selected
+                    and model.get("purpose") == "vision"
+                    and model.get("status") in {
+                        "ready", "untested", "heavy, optional"
+                    }
                 ),
                 None,
             )
@@ -486,7 +497,9 @@ def get_primary_vision_model_for_tier(
                 model for model in models
                 if model.get("repo_id") == repo_id
                 and model.get("purpose") == "vision"
-                and model.get("status") in {"ready", "untested"}
+                and model.get("status") in {
+                    "ready", "untested", "heavy, optional"
+                }
             ),
             None,
         )
@@ -495,14 +508,16 @@ def get_primary_vision_model_for_tier(
             model for model in registry.get("models", [])
             if model.get("purpose") == "vision"
             and tier in model.get("tiers", [])
-            and model.get("status") in {"ready", "untested"}
+            and model.get("status") in {
+                "ready", "untested", "heavy, optional"
+            }
         ),
         None,
     )
 
 
 def get_required_models_for_tier(
-    tier, config=None, big_vision_model=None
+    tier, config=None, vision_model_override=None
 ):
     """Return the embedding, primary vision, and voice models for a tier."""
     registry = config or load_model_registry()
@@ -513,7 +528,7 @@ def get_required_models_for_tier(
         and model.get("status") == "ready"
     ]
     vision = get_primary_vision_model_for_tier(
-        tier, registry, big_vision_model=big_vision_model
+        tier, registry, vision_model_override=vision_model_override
     )
     voice = get_voice_model_for_tier(tier, registry)
     if len(embeddings) != 1 or vision is None or voice is None:
@@ -548,10 +563,10 @@ def get_voice_model_for_tier(tier, config=None, model_name=None):
 
 
 def get_min_free_disk_gb_for_tier(
-    tier, config=None, big_vision_model=None
+    tier, config=None, vision_model_override=None
 ):
     models = get_required_models_for_tier(
-        tier, config, big_vision_model=big_vision_model
+        tier, config, vision_model_override=vision_model_override
     )
     required_bytes = sum(
         int(model.get("download_size_bytes") or sum(model.get("files", {}).values()))
@@ -572,7 +587,8 @@ def get_config_path(filename):
         "settings.json": {
             "indexed_folders": [],
             "performance_tier": "auto",
-            "big_vision_model": "gemma-4-E2B-it",
+            "vision_model_override": "auto",
+            "background_mode": "gentle",
             "voice_enabled": True,
             "voice_key": "left alt",
             "voice_hold_ms": 400,

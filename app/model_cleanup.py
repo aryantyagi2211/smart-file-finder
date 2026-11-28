@@ -520,11 +520,11 @@ def _required_repo_ids(registry, settings, current_tier):
             get_required_models_for_tier,
         )
 
-        selected_vision = settings.get("big_vision_model", "gemma-4-E2B-it")
+        selected_vision = settings.get("vision_model_override", "auto")
         required = get_required_models_for_tier(
             current_tier,
             registry,
-            big_vision_model=selected_vision,
+            vision_model_override=selected_vision,
         )
         result = {
             model["repo_id"] for model in required if model.get("repo_id")
@@ -542,13 +542,13 @@ def _required_repo_ids(registry, settings, current_tier):
         if selected_voice is not None:
             result.add(selected_voice["repo_id"])
 
-    selected_vision = settings.get("big_vision_model", "gemma-4-E2B-it")
-    if selected_vision == "gemma-4-E4B-it":
+    selected_vision = settings.get("vision_model_override", "auto")
+    if selected_vision != "auto":
         result.update(
-            model["repo_id"]
-            for model in registry.get("optional_models", [])
-            if model.get("setting_value") == selected_vision
-            and model.get("repo_id")
+            model.get("repo_id")
+            for model in all_models
+            if model.get("repo_id") == selected_vision
+            and model.get("purpose") == "vision"
         )
     return result
 
@@ -559,13 +559,13 @@ def _fallback_repo_ids(registry, settings, current_tier):
     from app_paths import get_primary_vision_model_for_tier
 
     tier_index = _TIER_NAMES.index(current_tier)
-    selected_vision = settings.get("big_vision_model", "gemma-4-E2B-it")
+    selected_vision = settings.get("vision_model_override", "auto")
     chain = []
     for tier in reversed(_TIER_NAMES[:tier_index + 1]):
         model = get_primary_vision_model_for_tier(
             tier,
             registry,
-            big_vision_model=selected_vision,
+            vision_model_override=selected_vision,
         )
         repo_id = model.get("repo_id") if model else None
         if repo_id and repo_id not in chain:
@@ -605,6 +605,9 @@ def _classify_model(
     elif repo_id in fallback_repo_ids and downloaded:
         underlying = "FALLBACK"
         reason = "next vision fallback for the current tier"
+    elif model.get("optional_pack"):
+        underlying = "CANDIDATE"
+        reason = "optional quality pack; not selected in settings"
     else:
         assigned_tiers = [
             tier for tier in _TIER_NAMES if tier in registered_tiers

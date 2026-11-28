@@ -70,8 +70,10 @@ from indexing.backfill_index import (
 from pathlib import Path
 from app_paths import (
     ensure_config_exists,
-    get_big_vision_model_setting,
+    find_model,
+    get_vision_model_override,
     get_hardware_profile_path,
+    get_models_dir,
     get_min_free_disk_gb_for_tier,
     get_resource_path,
     get_config_path,
@@ -97,6 +99,12 @@ from PyQt6.QtGui import QIcon
 
 from app.indexing_status import IndexingStatusWidget
 from indexing.embedder import preload_model
+from indexing.background_mode import (
+    FULL_MODE,
+    GENTLE_MODE,
+    IndexingLoadController,
+    normalize_background_mode,
+)
 from observability.logger import log, log_voice, log_voice_exception
 
 import time
@@ -133,11 +141,26 @@ class VoiceBridge(QObject):
     slow_voice = pyqtSignal(float, float)
 
 
+def _serialize_index(method):
+    def invoke(self, *args, **kwargs):
+        with self._index_lock:
+            return method(self, *args, **kwargs)
+
+    return invoke
+
+
 class LiveIndexHandler(FileSystemEventHandler):
-    def __init__(self, status_callback=None, model_status_callback=None):
+    def __init__(
+        self,
+        status_callback=None,
+        model_status_callback=None,
+        background_mode=None,
+    ):
         super().__init__()
         self.status_callback = status_callback
         self.model_status_callback = model_status_callback
+        self.background_mode = normalize_background_mode(background_mode)
+        self._index_lock = threading.Lock()
 
     def on_created(self, event):
         if not event.is_directory:
@@ -177,6 +200,7 @@ class LiveIndexHandler(FileSystemEventHandler):
             and not any(excluded in path_obj.parts for excluded in EXCLUDED_FOLDER_NAMES)
         )
 
+    @_serialize_index
     def _index(self, file_path, force=False):
         if not self._is_supported_path(file_path):
             return
@@ -185,12 +209,21 @@ class LiveIndexHandler(FileSystemEventHandler):
                 f"Indexing changed file: {Path(file_path).stem}"
             )
         try:
-            index_options = {"force": force}
-            if self.model_status_callback is not None:
-                index_options["model_status_callback"] = (
-                    self.model_status_callback
-                )
-            status = index_one_file(file_path, **index_options)
+            controller = IndexingLoadController(
+                mode=self.background_mode,
+                status_callback=self.status_callback,
+            )
+            with controller:
+                controller.before_file()
+                try:
+                    index_options = {"force": force}
+                    if self.model_status_callback is not None:
+                        index_options["model_status_callback"] = (
+                            self.model_status_callback
+                        )
+                    status = index_one_file(file_path, **index_options)
+                finally:
+                    controller.after_file()
             print(status)
         except Exception as e:
             print(f"[ERROR - live watch] {file_path} -> {e}")
@@ -236,6 +269,31 @@ class SmartFileFinderApp:
             "Performance tier: Detecting..."
         )
         self.performance_tier_action.setEnabled(False)
+        tray_menu.addSeparator()
+        self._background_mode = normalize_background_mode(
+            self._load_voice_setting("background_mode", GENTLE_MODE)
+        )
+        self._vision_model_override = get_vision_model_override()
+        self.background_mode_action = tray_menu.addAction(
+            f"Background mode: {self._background_mode.capitalize()}"
+        )
+        self.background_mode_action.setCheckable(True)
+        self.background_mode_action.setChecked(
+            self._background_mode == GENTLE_MODE
+        )
+        self.background_mode_action.toggled.connect(
+            self._on_background_mode_toggled
+        )
+        self.vision_quality_action = tray_menu.addAction(
+            "Use Gemma E2B quality pack (10.3 GB)"
+        )
+        self.vision_quality_action.setCheckable(True)
+        self.vision_quality_action.setChecked(
+            self._vision_model_override == "google/gemma-4-E2B-it"
+        )
+        self.vision_quality_action.toggled.connect(
+            self._on_vision_quality_toggled
+        )
         tray_menu.addSeparator()
         self.voice_action = tray_menu.addAction("Voice search: On")
         self.voice_action.triggered.connect(self._toggle_voice)
@@ -364,6 +422,111 @@ class SmartFileFinderApp:
             name="hardware-profile",
         )
         self._hardware_detection_thread.start()
+
+    def _on_background_mode_toggled(self, gentle_enabled):
+        self._background_mode = (
+            GENTLE_MODE if gentle_enabled else FULL_MODE
+        )
+        self._save_voice_setting("background_mode", self._background_mode)
+        self.background_mode_action.setText(
+            f"Background mode: {self._background_mode.capitalize()}"
+        )
+        handler = getattr(self, "_live_index_handler", None)
+        if handler is not None:
+            handler.background_mode = self._background_mode
+        log(f"Indexing background mode set to {self._background_mode}")
+
+    def _on_vision_quality_toggled(self, enabled):
+        previous = getattr(self, "_vision_model_override", "auto")
+        selected = "google/gemma-4-E2B-it" if enabled else "auto"
+        self._vision_model_override = selected
+        self._save_voice_setting("vision_model_override", selected)
+        tier = getattr(self, "_voice_tier", None)
+        if tier not in {"mid", "big"}:
+            return
+        if getattr(self, "setup_window", None) is not None:
+            log(
+                "Vision model selection deferred; another model setup is active."
+            )
+            self._restore_vision_model_selection(previous)
+            return
+
+        try:
+            missing = missing_models_for_tier(tier)
+            minimum_free_disk = get_min_free_disk_gb_for_tier(tier)
+        except (OSError, ValueError, KeyError) as error:
+            log(f"Vision model selection failed: {error}")
+            QMessageBox.warning(
+                None,
+                "Vision model setup",
+                f"Could not check the selected local model: {error}",
+            )
+            self._restore_vision_model_selection(previous)
+            return
+        if not missing:
+            return
+
+        free_disk_gb = None
+        try:
+            import psutil
+        except ImportError as error:
+            log(f"WARNING: Could not read free disk for vision setup: {error}")
+        else:
+            try:
+                free_disk_gb = psutil.disk_usage(
+                    str(get_models_dir())
+                ).free / 1_000_000_000
+            except (OSError, RuntimeError, psutil.Error) as error:
+                log(f"WARNING: Could not read free disk for vision setup: {error}")
+        if (
+            free_disk_gb is not None
+            and free_disk_gb < minimum_free_disk
+        ):
+            QMessageBox.warning(
+                None,
+                "Not enough free disk space",
+                f"The selected vision setup needs at least "
+                f"{minimum_free_disk} GB free. This PC has "
+                f"{free_disk_gb:.1f} GB available.",
+            )
+            self._restore_vision_model_selection(previous)
+            return
+        set_huggingface_offline(False)
+        self.setup_window = SetupWindow(
+            tier,
+            missing,
+            free_disk_gb,
+            purpose="vision_quality",
+            selection_reason=self._tier_reason,
+            selection_mode=self._tier_mode,
+        )
+        self.setup_window.status_changed.connect(
+            self.status_window.show_status
+        )
+        self.setup_window.ready.connect(self._on_vision_selection_ready)
+        self.setup_window.cancelled.connect(
+            lambda: self._on_vision_selection_cancelled(previous)
+        )
+        self.setup_window.show()
+
+    def _restore_vision_model_selection(self, value):
+        self._vision_model_override = value
+        signals_were_blocked = self.vision_quality_action.blockSignals(True)
+        try:
+            self.vision_quality_action.setChecked(
+                value == "google/gemma-4-E2B-it"
+            )
+        finally:
+            self.vision_quality_action.blockSignals(signals_were_blocked)
+        self._save_voice_setting("vision_model_override", value)
+
+    def _on_vision_selection_ready(self):
+        self.setup_window = None
+        set_huggingface_offline(True)
+
+    def _on_vision_selection_cancelled(self, previous):
+        self.setup_window = None
+        self._restore_vision_model_selection(previous)
 
     def _preload_embedding_model(self):
         self.progress_bridge.model_loading.emit(
@@ -596,11 +759,6 @@ class SmartFileFinderApp:
         try:
             profile = detect_hardware()
             override = get_performance_tier_override()
-            if get_big_vision_model_setting() == "gemma-4-E4B-it":
-                log(
-                    "WARNING: Gemma E4B is enabled for the big tier; "
-                    "this vision model is untested."
-                )
             tier, reason = choose_tier(profile, override)
         except Exception as error:
             log(f"Hardware profile or tier selection failed: {error}")
@@ -644,6 +802,9 @@ class SmartFileFinderApp:
         self._voice_tier = tier
         self._tier_reason = selection_reason
         self._tier_mode = mode
+        quality_action = getattr(self, "vision_quality_action", None)
+        if quality_action is not None:
+            quality_action.setEnabled(tier in {"mid", "big"})
         self.status_window.set_performance_tier(tier, mode)
         self.status_window.show_status("Checking required models...")
         self.status_window.show()
@@ -745,8 +906,13 @@ class SmartFileFinderApp:
         self._indexing_thread.start()
 
     def _run_initial_backfill(self):
-        self._preload_embedding_model()
-        self.progress_bridge.model_loading.emit("Starting initial indexing...")
+        controller = IndexingLoadController(
+            mode=self._background_mode,
+            status_callback=self.progress_bridge.notice.emit,
+        )
+        with controller:
+            self._preload_embedding_model()
+            self.progress_bridge.model_loading.emit("Starting initial indexing...")
 
         backfill(
             progress_callback=lambda folder, filename, done, total:
@@ -757,6 +923,7 @@ class SmartFileFinderApp:
                 self.progress_bridge.notice.emit(message),
             model_status_callback=lambda message:
                 self.progress_bridge.model_loading.emit(message),
+            background_mode=self._background_mode,
         )
         print("Indexing complete.")
         self.indexing_done_bridge.finished.emit()
@@ -811,7 +978,9 @@ class SmartFileFinderApp:
         handler = LiveIndexHandler(
             status_callback=self.progress_bridge.notice.emit,
             model_status_callback=self.progress_bridge.model_loading.emit,
+            background_mode=self._background_mode,
         )
+        self._live_index_handler = handler
         for folder in folders:
             if not Path(folder).is_dir():
                 log(f"WARNING: Not watching unreachable folder: {folder}")

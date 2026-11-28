@@ -8,23 +8,26 @@ from pathlib import Path
 import torch
 from PIL import Image
 from transformers import (
+    AutoConfig,
     AutoModelForImageTextToText,
     AutoProcessor,
     BitsAndBytesConfig,
+    Qwen3VLForConditionalGeneration,
 )
 
 from app.hardware_profile import get_current_tier
 from app_paths import (
     find_model,
-    get_big_vision_model_setting,
     get_config_path,
+    get_vision_model_override,
     get_primary_vision_model_for_tier,
 )
 from observability.logger import log
 
 MAX_IMAGE_DIMENSION = 768
+QWEN_MAX_PIXELS = 512 * 512
 _TIER_ORDER = ("small", "mid", "big")
-_VISION_STATUSES = {"ready", "untested"}
+_VISION_STATUSES = {"ready", "untested", "heavy, optional"}
 
 _model = None
 _processor = None
@@ -55,7 +58,7 @@ def _primary_vision_model(tier, models):
         return get_primary_vision_model_for_tier(
             tier,
             VISION_REGISTRY,
-            big_vision_model=get_big_vision_model_setting(),
+            vision_model_override=get_vision_model_override(),
         )
     return next(
         (
@@ -82,7 +85,7 @@ def _iter_vision_models(tier, hardware, models=None):
             model = get_primary_vision_model_for_tier(
                 candidate_tier,
                 VISION_REGISTRY,
-                big_vision_model=get_big_vision_model_setting(),
+                vision_model_override=get_vision_model_override(),
             )
         else:
             model = next(
@@ -170,11 +173,45 @@ def _load_smolvlm(model_entry, model_path, hardware):
     return model, processor
 
 
+def _load_qwen3vl(model_entry, model_path, hardware):
+    if not hardware.get("cuda_available"):
+        raise RuntimeError("The pre-quantized Qwen3-VL pack requires CUDA.")
+    config = AutoConfig.from_pretrained(
+        str(model_path),
+        local_files_only=True,
+    )
+    quantization_config = config.quantization_config
+    skip_modules = (
+        quantization_config.setdefault("llm_int8_skip_modules", [])
+        if isinstance(quantization_config, dict)
+        else quantization_config.llm_int8_skip_modules
+    )
+    # These checkpoint weights stay full precision and are not BNB-quantized.
+    deepstack_mergers = "model.visual.deepstack_merger_list"
+    if deepstack_mergers not in skip_modules:
+        skip_modules.append(deepstack_mergers)
+    processor = AutoProcessor.from_pretrained(
+        str(model_path),
+        local_files_only=True,
+        max_pixels=QWEN_MAX_PIXELS,
+    )
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        str(model_path),
+        config=config,
+        device_map="cuda",
+        dtype="auto",
+        local_files_only=True,
+    )
+    return model, processor
+
+
 def _load_model(model_entry, model_path, hardware):
     if model_entry.get("family") == "gemma4":
         return _load_gemma(model_entry, model_path)
     if model_entry.get("family") == "smolvlm":
         return _load_smolvlm(model_entry, model_path, hardware)
+    if model_entry.get("family") == "qwen3vl":
+        return _load_qwen3vl(model_entry, model_path, hardware)
     raise ValueError(f"Unknown vision model family: {model_entry.get('family')!r}")
 
 

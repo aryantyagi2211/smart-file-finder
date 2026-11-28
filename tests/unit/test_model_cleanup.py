@@ -65,10 +65,11 @@ def _tier_registry():
     candidate["benchmark_only"] = True
     tiny = _entry("Systran/faster-whisper-tiny.en", "voice", [])
     base = _entry("Systran/faster-whisper-base.en", "voice", [])
-    optional = _entry("google/gemma-4-E4B-it", "vision", [])
+    optional = _entry("test/optional-quality", "vision", [])
     optional.update({
-        "for_tier": "big",
-        "setting_value": "gemma-4-E4B-it",
+        "setting_value": optional["repo_id"],
+        "optional_pack": True,
+        "status": "heavy, optional",
     })
     return {
         "tiers": {
@@ -175,7 +176,7 @@ def test_scan_classifies_in_use_candidate_superseded_and_external(tmp_path):
         app_models_dir=app_models,
         hub_cache_dirs=[shared_cache],
         registry=registry,
-        settings={"big_vision_model": "gemma-4-E2B-it"},
+        settings={"vision_model_override": "auto"},
         current_tier="small",
     )
     by_repo = {model.repo_id: model for model in scanned}
@@ -250,11 +251,13 @@ def test_classification_rules_on_low_mid_and_high_tiers(tmp_path):
             app_models_dir=app_models,
             hub_cache_dirs=[],
             registry=registry,
-            settings={"big_vision_model": "gemma-4-E4B-it"},
+            settings={
+                "vision_model_override": "test/optional-quality"
+            },
             current_tier="big",
         )
     }
-    assert selected_optional["google/gemma-4-E4B-it"].status == "IN USE"
+    assert selected_optional["test/optional-quality"].status == "IN USE"
 
 
 def test_incomplete_fallback_cache_is_not_classified_as_fallback(tmp_path):
@@ -770,16 +773,64 @@ def test_gemma_e2b_is_protected_when_assigned_to_other_tiers(tmp_path):
 def test_selected_optional_model_is_in_use_for_cleanup():
     registry = _registry()
     optional = _entry("test/optional-vision", "vision", [])
-    optional["setting_value"] = "gemma-4-E4B-it"
+    optional["setting_value"] = optional["repo_id"]
+    optional["status"] = "heavy, optional"
     registry["optional_models"] = [optional]
 
     required = model_cleanup._required_repo_ids(
         registry,
-        {"big_vision_model": "gemma-4-E4B-it"},
+        {"vision_model_override": optional["repo_id"]},
         current_tier="small",
     )
 
     assert optional["repo_id"] in required
+
+
+def test_unassigned_gemma_quality_pack_is_deletable_but_selected_pack_is_in_use(
+    tmp_path,
+):
+    registry = _registry()
+    gemma = _entry("google/gemma-4-E2B-it", "vision", [])
+    gemma.update({
+        "optional_pack": True,
+        "status": "heavy, optional",
+        "setting_value": gemma["repo_id"],
+    })
+    registry["optional_models"] = [gemma]
+    app_models = tmp_path / "app" / "models"
+    _write_model(app_models, gemma)
+
+    unused = model_cleanup.scan_model_folders(
+        app_data_dir=tmp_path / "app",
+        app_models_dir=app_models,
+        hub_cache_dirs=[],
+        registry=registry,
+        settings={"vision_model_override": "auto"},
+        current_tier="small",
+    )[0]
+    assert unused.status == "CANDIDATE"
+    assert not unused.protected
+
+    removed = []
+    model_cleanup.cleanup_models(
+        [unused],
+        apply=True,
+        input_fn=lambda _prompt: "y",
+        output_fn=lambda _line: None,
+        remove_model_folder=lambda model: removed.append(model.repo_id),
+    )
+    assert removed == [gemma["repo_id"]]
+
+    selected = model_cleanup.scan_model_folders(
+        app_data_dir=tmp_path / "app",
+        app_models_dir=app_models,
+        hub_cache_dirs=[],
+        registry=registry,
+        settings={"vision_model_override": gemma["repo_id"]},
+        current_tier="small",
+    )[0]
+    assert selected.status == "IN USE"
+    assert selected.protected
 
 
 def test_safe_delete_targets_only_the_model_repo_folder(tmp_path, monkeypatch):

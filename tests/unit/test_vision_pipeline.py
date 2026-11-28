@@ -1,3 +1,4 @@
+import pytest
 import torch
 from PIL import Image
 
@@ -108,13 +109,17 @@ def test_mocked_smolvlm_loader_describes_image_with_registry_prompt(
     vision_pipeline.reset_vision_state()
 
 
-def test_failed_untested_big_model_falls_back_to_mid_once(tmp_path, monkeypatch):
+def test_failed_high_tier_model_falls_back_to_qwen_mid_once(
+    tmp_path, monkeypatch
+):
     big = _model(
-        "google/gemma-4-E4B-it", "big", "gemma4",
+        "big/repo", "big", "gemma4",
         requires_cuda=True, status="untested",
     )
     mid = _model(
-        "google/gemma-4-E2B-it", "mid", "gemma4",
+        "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
+        "mid",
+        "qwen3vl",
         requires_cuda=True,
     )
     small = _model(
@@ -147,11 +152,11 @@ def test_failed_untested_big_model_falls_back_to_mid_once(tmp_path, monkeypatch)
     vision_pipeline.reset_vision_state()
 
     assert vision_pipeline.describe_image(image_path) == (
-        "caption from google/gemma-4-E2B-it"
+        f"caption from {mid['repo_id']}"
     )
-    assert attempts == ["google/gemma-4-E4B-it", "google/gemma-4-E2B-it"]
-    assert vision_pipeline.get_active_vision_model() == "google/gemma-4-E2B-it"
-    assert "google/gemma-4-E4B-it" in vision_pipeline._unavailable_models
+    assert attempts == ["big/repo", mid["repo_id"]]
+    assert vision_pipeline.get_active_vision_model() == mid["repo_id"]
+    assert "big/repo" in vision_pipeline._unavailable_models
     vision_pipeline.reset_vision_state()
 
 
@@ -240,7 +245,9 @@ def test_missing_local_fallback_uses_filename_only_and_never_downloads(
 
 def test_runtime_out_of_memory_steps_down_to_small_model(tmp_path, monkeypatch):
     mid = _model(
-        "google/gemma-4-E2B-it", "mid", "gemma4",
+        "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit",
+        "mid",
+        "qwen3vl",
         requires_cuda=True,
     )
     small = _model(
@@ -269,13 +276,84 @@ def test_runtime_out_of_memory_steps_down_to_small_model(tmp_path, monkeypatch):
 
     monkeypatch.setattr(vision_pipeline, "_generate_description", generate)
     vision_pipeline.reset_vision_state()
-
     assert vision_pipeline.describe_image(image_path) == (
         "small model description"
     )
     assert generated == [mid["repo_id"], small["repo_id"]]
     assert vision_pipeline.get_active_vision_model() == small["repo_id"]
     vision_pipeline.reset_vision_state()
+
+
+def test_qwen3vl_loader_preserves_prequantized_weights_and_full_precision_mergers(
+    tmp_path, monkeypatch
+):
+    model = object()
+    processor = object()
+    model_config = type(
+        "ModelConfig",
+        (),
+        {"quantization_config": {"llm_int8_skip_modules": []}},
+    )()
+    model_options = []
+    processor_options = []
+
+    class FakeConfig:
+        @classmethod
+        def from_pretrained(cls, path, **options):
+            assert path == str(tmp_path)
+            assert options == {"local_files_only": True}
+            return model_config
+
+    class FakeQwen3VL:
+        @classmethod
+        def from_pretrained(cls, path, **options):
+            model_options.append((path, options))
+            return model
+
+    class FakeProcessor:
+        @classmethod
+        def from_pretrained(cls, path, **options):
+            processor_options.append((path, options))
+            return processor
+
+    monkeypatch.setattr(vision_pipeline, "AutoConfig", FakeConfig)
+    monkeypatch.setattr(
+        vision_pipeline, "Qwen3VLForConditionalGeneration", FakeQwen3VL
+    )
+    monkeypatch.setattr(vision_pipeline, "AutoProcessor", FakeProcessor)
+    loaded_model, loaded_processor = vision_pipeline._load_qwen3vl(
+        {"family": "qwen3vl"}, tmp_path, {"cuda_available": True}
+    )
+
+    assert loaded_model is model
+    assert loaded_processor is processor
+    assert model_options == [(
+        str(tmp_path),
+        {
+            "config": model_config,
+            "device_map": "cuda",
+            "dtype": "auto",
+            "local_files_only": True,
+        },
+    )]
+    assert processor_options == [(
+        str(tmp_path),
+        {
+            "local_files_only": True,
+            "max_pixels": vision_pipeline.QWEN_MAX_PIXELS,
+        },
+    )]
+    assert model_config.quantization_config["llm_int8_skip_modules"] == [
+        "model.visual.deepstack_merger_list"
+    ]
+    assert "quantization_config" not in model_options[0][1]
+
+
+def test_qwen3vl_loader_requires_cuda(tmp_path):
+    with pytest.raises(RuntimeError, match="requires CUDA"):
+        vision_pipeline._load_qwen3vl(
+            {"family": "qwen3vl"}, tmp_path, {"cuda_available": False}
+        )
 
 
 def test_image_indexing_records_description_model(tmp_path, monkeypatch):

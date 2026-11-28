@@ -38,7 +38,7 @@ def test_selects_big_for_high_end_gpu_and_ram():
 
 def test_disk_requirement_can_step_down_multiple_tiers():
     tier, reason = hardware_profile.choose_tier(
-        _profile(32, 16, free_disk_gb=16, gpu_name="NVIDIA RTX")
+        _profile(32, 16, free_disk_gb=6, gpu_name="NVIDIA RTX")
     )
 
     assert tier == "small"
@@ -216,7 +216,7 @@ def test_missing_model_tier_config_is_created_with_defaults(
     assert set(config["tiers"]) == {"small", "mid", "big"}
     assert config["tiers"]["big"]["min_vram_gb"] == 12
     assert config["tiers"]["mid"]["vision_model"] == (
-        "google/gemma-4-E2B-it (4-bit)"
+        "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit"
     )
     assert (project / "config" / "model_tiers.json").is_file()
 
@@ -235,15 +235,15 @@ def test_disk_minimums_follow_selected_required_model_payloads(
     assert {
         tier: config["tiers"][tier]["min_free_disk_gb"]
         for tier in ("small", "mid", "big")
-    } == {"small": 3, "mid": 19, "big": 19}
+    } == {"small": 3, "mid": 7, "big": 7}
 
     settings_path = app_paths.get_config_path("settings.json")
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["big_vision_model"] = "gemma-4-E4B-it"
+    settings["vision_model_override"] = "google/gemma-4-E2B-it"
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
 
     optional_config = hardware_profile.load_tier_config()
-    assert optional_config["tiers"]["big"]["min_free_disk_gb"] == 28
+    assert optional_config["tiers"]["big"]["min_free_disk_gb"] == 19
     assert optional_config["tiers"]["mid"]["min_free_disk_gb"] == 19
 
 

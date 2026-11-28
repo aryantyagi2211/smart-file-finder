@@ -50,7 +50,8 @@ def test_missing_settings_file_is_created_with_empty_folder_defaults(
     assert json.loads(config_path.read_text(encoding="utf-8")) == {
         "indexed_folders": [],
         "performance_tier": "auto",
-        "big_vision_model": "gemma-4-E2B-it",
+        "vision_model_override": "auto",
+        "background_mode": "gentle",
         "voice_enabled": True,
         "voice_key": "left alt",
         "voice_hold_ms": 400,

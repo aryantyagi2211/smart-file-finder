@@ -55,6 +55,7 @@ from indexing.file_router import (
 )
 from observability.logger import log
 from app_paths import get_app_root_dir, get_base_dir, get_config_path, normalize_path
+from indexing.background_mode import IndexingLoadController
 
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | TEXT_DOCUMENT_EXTENSIONS
 SCAN_EXTENSIONS = SUPPORTED_EXTENSIONS | VIDEO_EXTENSIONS | UNSUPPORTED_EXTENSIONS
@@ -330,9 +331,17 @@ def index_one_file(file_path, force=False, status_callback=None,
         return f"[INDEXED - image filename only] {path_str}"
     return f"[INDEXED - image] {path_str} -> \"{description}\""
 
+def _controlled_files(files, controller):
+    with controller:
+        for item in files:
+            controller.before_file()
+            yield item
+            controller.after_file()
+
+
 def backfill(settings_path=None, progress_callback=None, error_callback=None,
              indexed_folders=None, status_callback=None,
-             model_status_callback=None):
+             model_status_callback=None, background_mode=None):
     """
     Recursively scan every folder listed in settings.json and index all
     supported files found.
@@ -383,7 +392,13 @@ def backfill(settings_path=None, progress_callback=None, error_callback=None,
     total = len(all_files)
     results = []
 
-    for i, (folder_name, file_path) in enumerate(all_files):
+    controller = IndexingLoadController(
+        mode=background_mode,
+        status_callback=status_callback,
+    )
+    for i, (folder_name, file_path) in enumerate(
+        _controlled_files(all_files, controller)
+    ):
         short_name = file_path.stem
         short_name = " ".join(short_name.split()[:3])  # first 2-3 words only
 

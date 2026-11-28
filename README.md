@@ -158,7 +158,8 @@ first attempt comes back too weak or too narrow.
 - **UI**: PyQt6 (custom-styled, frameless windows)
 - **Embeddings**: `sentence-transformers` (`all-mpnet-base-v2`)
 - **Vision**: a locally-run, 4-bit quantized vision-language model
-  (Gemma), invoked only during indexing — never at search time, to keep
+  (Qwen3-VL by default; optional Gemma quality pack), invoked only during
+  indexing — never at search time, to keep
   search itself fast
 - **Vector storage**: ChromaDB (local, persistent)
 - **Metadata storage**: SQLite
@@ -201,8 +202,8 @@ vision model:
 | Tier | Models downloaded during first setup | Approx. total download | Minimum free disk |
 |---|---|---:|---:|
 | Low (Small) | `all-mpnet-base-v2` (0.44 GB) + SmolVLM-500M (1.02 GB) + Whisper small.en (486 MB) | 1.945 GB | 3 GB |
-| Mid | `all-mpnet-base-v2` (0.44 GB) + Gemma 4 E2B-it 4-bit (10.28 GB) + Whisper large-v3-turbo (1.622 GB) | 12.339 GB | 19 GB |
-| High (Big) | `all-mpnet-base-v2` (0.44 GB) + Gemma 4 E2B-it 4-bit (10.28 GB) + Whisper large-v3-turbo (1.622 GB) | 12.339 GB | 19 GB |
+| Mid | `all-mpnet-base-v2` (0.44 GB) + pre-quantized Qwen3-VL-2B (2.423 GB) + Whisper large-v3-turbo (1.622 GB) | 4.483 GB | 7 GB |
+| High (Big) | `all-mpnet-base-v2` (0.44 GB) + pre-quantized Qwen3-VL-2B (2.423 GB) + Whisper large-v3-turbo (1.622 GB) | 4.483 GB | 7 GB |
 
 These are model payload sizes; additional free space is required for download
 and setup. On the first run, the status panel briefly reports that it is
@@ -218,11 +219,19 @@ up; failures fall back to the same local files on CPU int8 without downloading
 another model. A CUDA out-of-memory decode retries once on CPU. Models unload
 after five idle minutes. If CPU turbo takes longer than 8 seconds for a
 5-second clip, the tray offers a consent-gated small.en alternative (486 MB).
-Small-tier image understanding runs on CPU; Mid and Big use the CUDA-capable
-Gemma vision model. Big currently uses the same E2B model as Mid; the stronger
-E4B model remains untested and is not included in the standard setup. If
-selected for Big, E4B adds about 16.02 GB and raises the free-disk minimum to
-28 GB.
+Small-tier image understanding runs on CPU; Mid and High use the pre-quantized
+CUDA-capable Qwen vision model, limited to 512 × 512 pixels to fit alongside
+the embedding model on the tested 4 GB GPU. The image-set comparison scored
+Qwen 4/5 top-1 hits versus Gemma 3/5, so Qwen is the Mid/High default. The
+optional Gemma 4 E2B quality pack can be selected from the tray; it adds about
+10.28 GB and raises the Mid/High minimum free disk to 19 GB. On the tested
+4 GB GPU, Gemma requires Full background mode; Gentle mode may fall back to
+Qwen to stay within its GPU memory cap. Mid/High vision falls back only to an
+already-downloaded SmolVLM-500M, then filename-only; indexing never downloads
+fallback models.
+The tray also switches between Gentle and Full indexing modes. Gentle is the
+default and limits indexing CPU/GPU resource use, pauses when the PC is busy,
+and limits model downloads to two parallel workers.
 
 ### Option 2 — Run from source
 

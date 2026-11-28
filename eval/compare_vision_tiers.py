@@ -32,6 +32,11 @@ def _progress_printer(name):
     return report
 
 
+def _gpu_memory_used_bytes(torch_module):
+    free_bytes, total_bytes = torch_module.cuda.mem_get_info()
+    return max(0, total_bytes - free_bytes)
+
+
 def _ensure_model(model):
     from app_paths import find_model
     from indexing.model_downloader import download_model, set_huggingface_offline
@@ -39,7 +44,15 @@ def _ensure_model(model):
     if find_model(model["repo_id"]) is not None:
         return
     set_huggingface_offline(False)
-    print(f"Downloading comparison model: {model['repo_id']}", flush=True)
+    size = int(
+        model.get("download_size_bytes")
+        or sum(model.get("files", {}).values())
+    )
+    print(
+        f"Downloading {model['repo_id']} ({size / 1_000_000_000:.3f} GB) "
+        "after explicit comparison consent.",
+        flush=True,
+    )
     download_model(
         model,
         progress_cb=_progress_printer(model["name"]),
@@ -51,6 +64,11 @@ def _worker(args):
     from app.hardware_profile import set_current_tier
     from app_paths import normalize_path
     from indexing.backfill_index import index_one_file
+    from indexing.background_mode import (
+        GENTLE_MODE,
+        IndexingLoadController,
+        normalize_background_mode,
+    )
     from indexing.embedder import preload_model
     from indexing.vision_pipeline import VISION_MODELS, unload_vision_model
     from indexing import vision_pipeline
@@ -62,10 +80,8 @@ def _worker(args):
         model for model in VISION_MODELS
         if model.get("repo_id") == args.repo
     )
-    if args.big_vision_model:
-        vision_pipeline.get_big_vision_model_setting = (
-            lambda: args.big_vision_model
-        )
+    if args.repo == "google/gemma-4-E2B-it":
+        vision_pipeline.get_vision_model_override = lambda: args.repo
     if args.tier == "small":
         for model in VISION_MODELS:
             if (
@@ -78,7 +94,7 @@ def _worker(args):
 
     with open(GOLDEN_SET_PATH, encoding="utf-8-sig") as file:
         cases = json.load(file)
-    image_names = sorted({
+    image_names = {
         name
         for case in cases
         for name in (
@@ -86,7 +102,14 @@ def _worker(args):
             or ([case["expected_file"]] if case.get("expected_file") else [])
         )
         if Path(name).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-    })
+    }
+    image_names.update(
+        path.name
+        for path in (PROJECT_ROOT / "test_data").iterdir()
+        if path.is_file()
+        and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+    )
+    image_names = sorted(image_names)
     image_paths = [
         Path(normalize_path(PROJECT_ROOT / "test_data" / name))
         for name in image_names
@@ -96,28 +119,83 @@ def _worker(args):
 
     process = psutil.Process()
     peak_rss = [process.memory_info().rss]
+    peak_vram = [0]
+    try:
+        initial_gpu_used = (
+            _gpu_memory_used_bytes(vision_pipeline.torch)
+            if vision_pipeline.torch.cuda.is_available()
+            else None
+        )
+    except (AttributeError, RuntimeError) as error:
+        print(f"Physical GPU memory sampling unavailable: {error}", flush=True)
+        initial_gpu_used = None
+    cpu_samples = []
+    load_seconds = [0.0]
     stop_sampling = threading.Event()
+    original_loader = vision_pipeline._load_model
 
     def sample_memory():
-        while not stop_sampling.wait(0.1):
+        while not stop_sampling.is_set():
             try:
                 peak_rss[0] = max(peak_rss[0], process.memory_info().rss)
-            except psutil.Error:
+                cpu_samples.append(psutil.cpu_percent(interval=0.1))
+                try:
+                    cuda_available = vision_pipeline.torch.cuda.is_available()
+                except RuntimeError as error:
+                    print(f"CUDA metric sampling failed: {error}", flush=True)
+                    cuda_available = False
+                if cuda_available and initial_gpu_used is not None:
+                    used_bytes = _gpu_memory_used_bytes(
+                        vision_pipeline.torch
+                    )
+                    peak_vram[0] = max(
+                        peak_vram[0],
+                        used_bytes - initial_gpu_used,
+                    )
+            except (psutil.Error, RuntimeError):
                 return
 
     sampler = threading.Thread(target=sample_memory, daemon=True)
     sampler.start()
-    preload_model()
     durations = {}
+    benchmark_started = time.perf_counter()
     try:
-        for image_path in image_paths:
+        controller = IndexingLoadController(
+            mode=normalize_background_mode(args.background_mode)
+        )
+
+        def timed_loader(*loader_args, **loader_kwargs):
             started = time.perf_counter()
-            status = index_one_file(
-                image_path, force=True, retain_vision_model=True
-            )
-            durations[image_path.name] = time.perf_counter() - started
-            if status.startswith("[ERROR]"):
-                raise RuntimeError(status)
+            try:
+                return original_loader(*loader_args, **loader_kwargs)
+            finally:
+                load_seconds[0] += time.perf_counter() - started
+
+        vision_pipeline._load_model = timed_loader
+        with controller:
+            preload_model()
+            for image_path in image_paths:
+                controller.before_file()
+                started = time.perf_counter()
+                status = index_one_file(
+                    image_path, force=True, retain_vision_model=True
+                )
+                durations[image_path.name] = time.perf_counter() - started
+                if status.startswith("[ERROR]"):
+                    raise RuntimeError(status)
+                controller.after_file()
+        total_seconds = time.perf_counter() - benchmark_started
+        peak_rss[0] = max(peak_rss[0], process.memory_info().rss)
+        if vision_pipeline.torch.cuda.is_available():
+            if initial_gpu_used is not None:
+                used_bytes = _gpu_memory_used_bytes(vision_pipeline.torch)
+                peak_vram[0] = max(
+                    peak_vram[0],
+                    used_bytes - initial_gpu_used,
+                )
+        stop_sampling.set()
+        sampler.join(timeout=2)
+        vision_pipeline._load_model = original_loader
         unload_vision_model()
 
         descriptions = {}
@@ -131,12 +209,9 @@ def _worker(args):
             model_used = (
                 (get_file_metadata(image_path) or {}).get("vision_model")
             )
-            if (
-                args.repo == "google/gemma-4-E4B-it"
-                and model_used != args.repo
-            ):
+            if model_used != args.repo:
                 raise RuntimeError(
-                    f"Gemma E4B was not used for {image_path.name}; "
+                    f"{args.repo} was not used for {image_path.name}; "
                     f"active vision model was {model_used or 'filename-only'}."
                 )
             descriptions[image_path.name] = {
@@ -198,7 +273,6 @@ def _worker(args):
                 acceptable & {path.casefold() for path in returned}
             )
 
-        peak_rss[0] = max(peak_rss[0], process.memory_info().rss)
         result = {
             "model": selected_model["name"],
             "repo_id": args.repo,
@@ -206,9 +280,19 @@ def _worker(args):
             "seconds_per_image": (
                 sum(durations.values()) / len(durations) if durations else 0
             ),
+            "load_seconds": load_seconds[0],
             "seconds_by_image": durations,
+            "total_seconds": total_seconds,
             "peak_rss_mb": peak_rss[0] / 1_000_000,
+            "peak_vram_mb": peak_vram[0] / 1_000_000,
+            "average_cpu_percent": (
+                sum(cpu_samples) / len(cpu_samples) if cpu_samples else 0
+            ),
+            "background_mode": normalize_background_mode(args.background_mode),
+            "image_count": len(image_paths),
             "image_cases": len(image_cases),
+            "top1_hits": hit_count,
+            "shown_hits": shown_hit_count,
             "top1_hit": hit_count / len(image_cases) if image_cases else 0,
             "shown_hit": shown_hit_count / len(image_cases) if image_cases else 0,
             "descriptions": descriptions,
@@ -217,127 +301,139 @@ def _worker(args):
             json.dumps(result, indent=2), encoding="utf-8"
         )
     finally:
+        vision_pipeline._load_model = original_loader
         stop_sampling.set()
         sampler.join(timeout=2)
         unload_vision_model()
 
 
-def _build_comparisons(registry, include_e4b=False):
-    comparisons = [
-        (model, "small")
-        for model in registry
-        if model.get("purpose") == "vision"
-        and model.get("candidate_tier") == "small"
-        and model.get("family") == "smolvlm"
-    ]
-    selected_small = next(
+def _build_comparisons(registry):
+    smol = next(
         model for model in registry
         if model.get("purpose") == "vision"
-        and "small" in model.get("tiers", [])
+        and model.get("repo_id") == "HuggingFaceTB/SmolVLM-500M-Instruct"
     )
-    if all(model["repo_id"] != selected_small["repo_id"] for model, _ in comparisons):
-        comparisons.insert(0, (selected_small, "small"))
-    mid_model = next(
+    qwen = next(
         model for model in registry
-        if model.get("purpose") == "vision" and "mid" in model.get("tiers", [])
+        if model.get("purpose") == "vision"
+        and model.get("repo_id")
+        == "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit"
     )
-    comparisons.append((mid_model, "mid"))
-    if include_e4b:
-        e4b_model = next(
-            (
-                model for model in registry
-                if model.get("purpose") == "vision"
-                and model.get("setting_value") == "gemma-4-E4B-it"
-                and model.get("status") in {"ready", "untested"}
-            ),
-            None,
-        )
-        if e4b_model is None:
-            raise RuntimeError(
-                "The model registry does not contain a usable Gemma E4B entry."
-            )
-        comparisons.append((e4b_model, "big"))
-    return comparisons, mid_model
+    gemma = next(
+        model for model in registry
+        if model.get("purpose") == "vision"
+        and model.get("repo_id") == "google/gemma-4-E2B-it"
+    )
+    return [(smol, "small"), (qwen, "mid"), (gemma, "mid")]
 
 
-def _require_e4b_hardware():
-    from app.hardware_profile import detect_hardware
-
-    profile = detect_hardware()
-    requirements = {
-        "ram_gb": (24, "GB RAM"),
-        "vram_gb": (12, "GB NVIDIA VRAM"),
-        "free_disk_gb": (28, "GB free disk"),
-    }
-    unmet = [
-        f"{minimum} {label} required (detected {profile.get(key, 0) or 0})"
-        for key, (minimum, label) in requirements.items()
-        if float(profile.get(key) or 0) < minimum
+def _run_worker(model, tier, background_mode, data_dir, output_path):
+    environment = os.environ.copy()
+    environment["SMART_FILE_FINDER_EVAL_DATA_DIR"] = str(data_dir)
+    environment["HF_HUB_OFFLINE"] = "1"
+    if tier == "small":
+        environment["CUDA_VISIBLE_DEVICES"] = ""
+    else:
+        environment.pop("CUDA_VISIBLE_DEVICES", None)
+    command = [
+        sys.executable,
+        "-m",
+        "eval.compare_vision_tiers",
+        "--worker",
+        "--repo",
+        model["repo_id"],
+        "--tier",
+        tier,
+        "--output",
+        str(output_path),
+        "--background-mode",
+        background_mode,
     ]
-    if unmet:
-        raise RuntimeError(
-            "Gemma E4B comparison requires a compatible test PC: "
-            + "; ".join(unmet)
-        )
+    subprocess.run(
+        command,
+        cwd=PROJECT_ROOT,
+        env=environment,
+        check=True,
+    )
+    return json.loads(output_path.read_text(encoding="utf-8"))
 
 
-def _run_parent(include_e4b=False):
+def choose_default_vision_model(qwen_hits, gemma_hits):
+    """Keep Qwen unless it trails Gemma by more than one top-1 case."""
+    return "qwen" if qwen_hits >= gemma_hits - 1 else "gemma"
+
+
+def _run_parent(
+    allow_download=False,
+    background_mode="gentle",
+    compare_background_modes=False,
+):
     from app_paths import find_model
     registry = _read_registry()
-    if include_e4b:
-        _require_e4b_hardware()
-    comparisons, mid_model = _build_comparisons(registry, include_e4b)
+    comparisons = _build_comparisons(registry)
 
     for model, _tier in comparisons:
-        _ensure_model(model)
-    if find_model(mid_model["repo_id"]) is None:
-        raise RuntimeError("The cached mid-tier Gemma E2B model is incomplete.")
+        if find_model(model["repo_id"]) is None:
+            if not allow_download:
+                size = int(
+                    model.get("download_size_bytes")
+                    or sum(model.get("files", {}).values())
+                )
+                raise RuntimeError(
+                    f"{model['repo_id']} is not downloaded "
+                    f"({size / 1_000_000_000:.3f} GB). Re-run with "
+                    "--download-missing only after consenting to the download."
+                )
+            _ensure_model(model)
 
     with tempfile.TemporaryDirectory(prefix="sff-vision-eval-") as temp_root:
         outputs = []
         for index, (model, tier) in enumerate(comparisons):
             data_dir = Path(temp_root) / f"data-{index}"
             output_path = Path(temp_root) / f"result-{index}.json"
-            environment = os.environ.copy()
-            environment["SMART_FILE_FINDER_EVAL_DATA_DIR"] = str(data_dir)
-            environment["HF_HUB_OFFLINE"] = "1"
-            if tier == "small":
-                environment["CUDA_VISIBLE_DEVICES"] = ""
-            else:
-                environment.pop("CUDA_VISIBLE_DEVICES", None)
-            command = [
-                sys.executable,
-                "-m",
-                "eval.compare_vision_tiers",
-                "--worker",
-                "--repo",
-                model["repo_id"],
-                "--tier",
-                tier,
-                "--output",
-                str(output_path),
-            ]
-            if tier == "big":
-                command.extend([
-                    "--big-vision-model",
-                    "gemma-4-E4B-it",
-                ])
-            subprocess.run(
-                command,
-                cwd=PROJECT_ROOT,
-                env=environment,
-                check=True,
+            outputs.append(
+                _run_worker(
+                    model,
+                    tier,
+                    background_mode,
+                    data_dir,
+                    output_path,
+                )
             )
-            outputs.append(json.loads(output_path.read_text(encoding="utf-8")))
+        mode_results = []
+        if compare_background_modes:
+            qwen_model = next(
+                model for model, _tier in comparisons
+                if model["repo_id"]
+                == "unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit"
+            )
+            for index, mode in enumerate(("gentle", "full")):
+                mode_results.append(
+                    _run_worker(
+                        qwen_model,
+                        "mid",
+                        mode,
+                        Path(temp_root) / f"mode-data-{index}",
+                        Path(temp_root) / f"mode-result-{index}.json",
+                    )
+                )
 
     print("\nImage-set comparison")
-    print("| Model | Seconds/image | Peak RAM (MB) | Top-1 hit | Shown hit |")
-    print("|---|---:|---:|---:|---:|")
+    print(
+        "| Model | Load (s) | Seconds/image | Peak RAM (MB) | "
+        "Peak VRAM (MB) | Avg CPU (%) | Top-1 hit | Shown hit |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     for result in outputs:
         print(
-            f"| {result['model']} | {result['seconds_per_image']:.2f} | "
-            f"{result['peak_rss_mb']:.0f} | {result['top1_hit']:.0%} | "
-            f"{result['shown_hit']:.0%} |"
+            f"| {result['model']} | {result['load_seconds']:.2f} | "
+            f"{result['seconds_per_image']:.2f} | {result['peak_rss_mb']:.0f} | "
+            f"{result['peak_vram_mb']:.0f} | "
+            f"{result['average_cpu_percent']:.1f} | "
+            f"{result['top1_hit']:.0%} ({result['top1_hits']}/"
+            f"{result['image_cases']}) | "
+            f"{result['shown_hit']:.0%} ({result['shown_hits']}/"
+            f"{result['image_cases']}) |"
         )
     for result in outputs:
         print(f"\n{result['model']} descriptions:")
@@ -346,11 +442,36 @@ def _run_parent(include_e4b=False):
                 f"- {name} [{description['vision_model'] or 'filename-only'}]: "
                 f"{description['text']}"
             )
-    if not include_e4b:
+    by_repo = {result["repo_id"]: result for result in outputs}
+    qwen = by_repo["unsloth/Qwen3-VL-2B-Instruct-unsloth-bnb-4bit"]
+    gemma = by_repo["google/gemma-4-E2B-it"]
+    decision = choose_default_vision_model(
+        qwen["top1_hits"], gemma["top1_hits"]
+    )
+    print(
+        "\nDecision rule: Qwen3-VL is eligible if it trails Gemma E2B "
+        "by no more than one top-1 case."
+    )
+    print(
+        f"Decision: {decision.upper()} default "
+        f"(Qwen {qwen['top1_hits']}/{qwen['image_cases']}; "
+        f"Gemma {gemma['top1_hits']}/{gemma['image_cases']})."
+    )
+    if compare_background_modes:
+        print("\nQwen indexing: gentle versus full")
         print(
-            "\nGemma E4B was not included. On a compatible PC, use "
-            "--include-e4b to benchmark it."
+            "| Mode | Peak RAM (MB) | Peak VRAM (MB) | "
+            "Average CPU (%) | Total time (s) |"
         )
+        print("|---|---:|---:|---:|---:|")
+        for result in mode_results:
+            print(
+                f"| {result['background_mode']} | "
+                f"{result['peak_rss_mb']:.0f} | "
+                f"{result['peak_vram_mb']:.0f} | "
+                f"{result['average_cpu_percent']:.1f} | "
+                f"{result['total_seconds']:.2f} |"
+            )
 
 
 def main():
@@ -360,19 +481,29 @@ def main():
     parser.add_argument("--tier")
     parser.add_argument("--output")
     parser.add_argument(
-        "--include-e4b",
+        "--download-missing",
         action="store_true",
-        help=(
-            "Download and benchmark optional Gemma E4B; requires at least "
-            "24 GB RAM, 12 GB NVIDIA VRAM, and 28 GB free disk."
-        ),
+        help="Permit downloads after explicit user consent.",
     )
-    parser.add_argument("--big-vision-model")
+    parser.add_argument(
+        "--background-mode",
+        choices=("gentle", "full"),
+        default="gentle",
+    )
+    parser.add_argument(
+        "--compare-background-modes",
+        action="store_true",
+        help="Also measure Qwen indexing in both gentle and full modes.",
+    )
     args = parser.parse_args()
     if args.worker:
         _worker(args)
     else:
-        _run_parent(include_e4b=args.include_e4b)
+        _run_parent(
+            allow_download=args.download_missing,
+            background_mode=args.background_mode,
+            compare_background_modes=args.compare_background_modes,
+        )
 
 
 if __name__ == "__main__":
