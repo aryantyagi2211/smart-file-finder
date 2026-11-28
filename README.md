@@ -226,9 +226,9 @@ Qwen 4/5 top-1 hits versus Gemma 3/5, so Qwen is the Mid/High default. The
 optional Gemma 4 E2B quality pack can be selected from the tray; it adds about
 10.28 GB and raises the Mid/High minimum free disk to 19 GB. On the tested
 4 GB GPU, Gemma requires Full background mode; Gentle mode may fall back to
-Qwen to stay within its GPU memory cap. Mid/High vision falls back only to an
-already-downloaded SmolVLM-500M, then filename-only; indexing never downloads
-fallback models.
+the already-downloaded SmolVLM-500M to stay within its GPU memory cap.
+Mid/High vision falls back only to an already-downloaded SmolVLM-500M, then
+filename-only; indexing never downloads fallback models.
 The tray also switches between Gentle and Full indexing modes. Gentle is the
 default and limits indexing CPU/GPU resource use, pauses when the PC is busy,
 and limits model downloads to two parallel workers.
