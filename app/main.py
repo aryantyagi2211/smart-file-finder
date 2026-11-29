@@ -336,7 +336,7 @@ class SmartFileFinderApp:
             max_seconds=self._load_voice_setting("voice_max_seconds", 15)
         )
         self._voice_preroll_active = False
-        self._voice_tail_timer = QTimer(self)
+        self._voice_tail_timer = QTimer()
         self._voice_tail_timer.setSingleShot(True)
         self._voice_tail_timer.timeout.connect(self._finish_voice_recording)
         self.voice_transcriber = None

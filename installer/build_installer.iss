@@ -1,6 +1,6 @@
 [Setup]
 AppName=Smart File Finder
-AppVersion=1.0
+AppVersion=1.1
 AppPublisher=Aryan Tyagi
 DefaultGroupName=Smart File Finder
 PrivilegesRequired=lowest

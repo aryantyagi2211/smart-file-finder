@@ -30,9 +30,11 @@ Status: **Done** — unit and integration tests, the golden-set evaluation, thre
 ## Open work
 
 - Real Left Alt press/release, focus behavior in other apps, microphone, and accent verification of voice search is still needed.
-- Final repackaging of the executable.
-- Rebuild of the installer.
 - README update for the completed update round.
+
+## Windows build
+
+- 2026-11-29: rebuilt and prepared the Windows 1.1 onedir application and installer; no source, search, threshold, UI, voice, or model behavior was changed.
 
 ## Current status
 

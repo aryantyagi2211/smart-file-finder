@@ -62,6 +62,7 @@ Device-tier plan:
 - Startup status reads PC specifications on the first run only, then shows the selected Low/Mid/High tier. Required model downloads are named one at a time; model-loading status distinguishes embedding, lazy vision, and lazy voice loads from indexing. Live file changes show indexing activity and return to "Watching for changes".
 - Disk minimums are the rounded-up 1.5x size of each tier's required embedding, vision, and voice model payloads. Embeddings remain `all-mpnet-base-v2` for every tier.
 - Evaluation can isolate its data with `SMART_FILE_FINDER_EVAL_DATA_DIR`; the comparison runner sets it only in worker processes, leaving normal app runs unchanged.
+- Windows distribution build is version 1.1. `SmartFileFinder.spec` remains onedir and bundles `config`, PyQt6, Torch/CUDA, Transformers, BNB/Accelerate, voice, embedding, and vector dependencies. The per-user Inno installer keeps the startup shortcut unchecked and never removes `%LOCALAPPDATA%\SmartFileFinder`.
 - Small-tier comparison favors SmolVLM-500M over 256M on this machine: higher image-case top-1/shown hit rates (60% vs 40%) with similar peak RAM, despite slower image processing (15.15 vs 10.93 seconds/image).
 - Gemma E2B remains a selectable optional quality pack and is not included in default tier downloads.
 - Feature 3: voice search, English-only initially, using local Whisper.
